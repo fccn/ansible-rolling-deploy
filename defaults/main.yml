@@ -8,9 +8,29 @@ rolling_deploy_parent_servers_ipv4: []
 rolling_deploy_parent_servers_ipv6: []
 
 # Determine the iptables state based on whether rolling deployment is starting or not
-rolling_deploy_iptables_state: "{{ 'present' if ( rolling_deploy_starting | default('false') ) else 'absent' }}"
+rolling_deploy_iptables_state: "{{ 'present' if rolling_deploy_starting | bool else 'absent' }}"
 
 # Block both FORWARD and INPUT chains to cover both Docker and non-Docker deployments
 rolling_deploy_chains:
   - FORWARD # if docker based deployment
   - INPUT   # if non-docker based deployment or docker using host network mode
+
+# Connection draining, after blocking the parent servers: wait until no client connection is left on
+# these local ports, so the load balancers have really stopped sending traffic to this node.
+# Waits up to rolling_deploy_drain_timeout seconds for each port, once for IPv4 and once more for IPv6
+# when rolling_deploy_parent_servers_ipv6 is set, then warns and continues: a long download, or a client
+# the load balancer keeps sending here (source IP persistence), can keep a port from draining.
+# An empty list disables the draining.
+rolling_deploy_drain_ports:
+  - 80
+  - 443
+rolling_deploy_drain_timeout: 300
+
+# Remote IPs whose connections don't count, like monitoring servers that check this node directly.
+# Single IPs or hostnames, not networks.
+rolling_deploy_drain_exclude_hosts: []
+
+# TCP states counted as a client connection. Without TIME_WAIT, that lingers after the connection is closed.
+rolling_deploy_drain_active_connection_states:
+  - ESTABLISHED
+  - SYN_RECV

@@ -52,6 +52,10 @@ roles:
 | `rolling_deploy_parent_servers_ipv6` | `[]` | List of IPv6 addresses of load balancers |
 | `rolling_deploy_iptables_state` | Auto-calculated | Iptables rule state (`present` or `absent`) |
 | `rolling_deploy_chains` | `[FORWARD, INPUT]` | Iptables chains to modify |
+| `rolling_deploy_drain_ports` | `[80, 443]` | Local ports to wait to have no client connection after blocking, `[]` to disable |
+| `rolling_deploy_drain_timeout` | `300` | Seconds to wait for each port to drain, per IP family, then it warns and continues |
+| `rolling_deploy_drain_exclude_hosts` | `[]` | Remote IPs or hostnames whose connections don't count, like monitoring servers |
+| `rolling_deploy_drain_active_connection_states` | `[ESTABLISHED, SYN_RECV]` | TCP states counted as a client connection |
 
 See [defaults/main.yml](defaults/main.yml) for complete variable definitions.
 
@@ -176,8 +180,10 @@ rolling_deploy_parent_servers_ipv6:
 
 1. **Traffic Blocking Phase** (`rolling_deploy_starting: true`)
    - Inserts iptables rules at the top of FORWARD and INPUT chains
-   - Blocks incoming connections from specified load balancers
-   - Existing connections remain active
+   - Drops every packet from the specified load balancers, including the ones of connections already open,
+     so their health checks fail and they stop sending traffic to the node
+   - Waits until no client connection is left on `rolling_deploy_drain_ports`, up to
+     `rolling_deploy_drain_timeout` seconds for each port and IP family, then warns and continues
 
 2. **Deployment Phase**
    - Node is isolated from new traffic
@@ -211,13 +217,20 @@ This ensures at least some nodes remain available during the deployment.
 
 ### Connection Draining
 
-Add a delay after blocking traffic to allow existing connections to complete:
+When blocking, the role waits until the load balancers have really stopped sending connections to the node:
+no connection in `ESTABLISHED` or `SYN_RECV` state is left on the `rolling_deploy_drain_ports`, to any local IPv4
+address, and to any IPv6 address too when `rolling_deploy_parent_servers_ipv6` is set. It doesn't fail
+when a port doesn't drain within `rolling_deploy_drain_timeout`, a long download or a client the load balancer
+keeps sending to the node (source IP persistence) can keep it busy, it warns and continues. It shows how long
+each port took to drain. Any other error, like an unknown connection state, fails the play with the node still
+blocked: fix it and run again, or run with `rolling_deploy_starting: false` to unblock the node.
 
-```yaml
-- name: Wait for connections to drain
-  wait_for:
-    timeout: 30
-```
+The timeout applies to each port, once for IPv4 and once more for IPv6 when `rolling_deploy_parent_servers_ipv6`
+is set, one after the other. A node whose ports never drain waits up to `rolling_deploy_drain_timeout` × number
+of ports × number of IP families: with the defaults, 2 × 300 seconds = 10 minutes, 20 minutes with IPv6.
+
+Connections from servers that check the node directly, not through the load balancers, never drain: add them
+to `rolling_deploy_drain_exclude_hosts`.
 
 ### Health Checks
 

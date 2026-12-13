@@ -6,19 +6,19 @@
       - rolling_deploy_parent_servers_ipv4 is defined
       - rolling_deploy_parent_servers_ipv4 | length > 0
     fail_msg: "rolling_deploy_parent_servers_ipv4 is not defined or empty. Please define it in your playbook or inventory."
-  tags: 
+  tags:
     - rolling_deploy
     - always
 
 - name: Debug rolling deploy action IPv4
   debug:
-    msg: "{{ 'Block' if ( rolling_deploy_starting | default('false') ) else 'Open' }} parent servers {{ rolling_deploy_parent_servers_ipv4 | join(',') }} on iptables"
-  tags: 
+    msg: "{{ 'Block' if rolling_deploy_starting | bool else 'Open' }} parent servers {{ rolling_deploy_parent_servers_ipv4 | join(',') }} on iptables"
+  tags:
     - rolling_deploy
     - always
 
 - name: Change parent servers IPv4 using iptables
-  iptables: 
+  iptables:
     ip_version: ipv4
     action: insert # rule should be inserted at the top
     rule_num: "1"
@@ -30,20 +30,20 @@
   loop: "{{ rolling_deploy_chains }}"
   when: rolling_deploy_parent_servers_ipv4 | length > 0
   become: yes
-  tags: 
+  tags:
     - rolling_deploy
     - always
 
 - name: Debug rolling deploy action IPv6
   debug:
-    msg: "{{ 'Block' if ( rolling_deploy_starting | default('false') ) else 'Open' }} parent servers {{ rolling_deploy_parent_servers_ipv6 | join(',') }} on iptables"
+    msg: "{{ 'Block' if rolling_deploy_starting | bool else 'Open' }} parent servers {{ rolling_deploy_parent_servers_ipv6 | join(',') }} on iptables"
   when: rolling_deploy_parent_servers_ipv6 | length > 0
-  tags: 
+  tags:
     - rolling_deploy
     - always
 
 - name: Change parent servers IPv6 using iptables
-  iptables: 
+  iptables:
     ip_version: ipv6
     # Rule should be inserted at the top
     action: insert
@@ -57,6 +57,48 @@
   loop: "{{ rolling_deploy_chains }}"
   when: rolling_deploy_parent_servers_ipv6 | length > 0
   become: yes
-  tags: 
+  tags:
+    - rolling_deploy
+    - always
+
+# wait_for only counts the connections to the local IP given in host, 127.0.0.1 by default: 0.0.0.0 counts
+# the IPv4 connections to any local IP (IPv4-mapped IPv6 ones included), :: the native IPv6 ones
+- name: Wait for the parent servers to stop sending connections
+  ansible.builtin.wait_for:
+    host: "{{ item.1 }}"
+    port: "{{ item.0 }}"
+    state: drained
+    active_connection_states: "{{ rolling_deploy_drain_active_connection_states }}"
+    exclude_hosts: "{{ rolling_deploy_drain_exclude_hosts }}"
+    timeout: "{{ rolling_deploy_drain_timeout }}"
+  vars:
+    rolling_deploy_drain_hosts: "{{ ['0.0.0.0'] + (['::'] if rolling_deploy_parent_servers_ipv6 | length > 0 else []) }}"
+  loop: "{{ rolling_deploy_drain_ports | product(rolling_deploy_drain_hosts) | list }}"
+  register: rolling_deploy_drain_result
+  # Some connections may never drain: only the timeout is ignored, to continue after it. Any other error, like
+  # an unknown connection state or an exclude host that doesn't resolve, fails instead of skipping the draining.
+  # In a loop, the registered variable is the result of the current item.
+  failed_when: >-
+    rolling_deploy_drain_result.failed | default(false)
+    and rolling_deploy_drain_result.msg | default('') is not match('Timeout when waiting for .+ to drain')
+  when: rolling_deploy_starting | bool
+  tags:
+    - rolling_deploy
+    - always
+
+# Only the timeout gets here with a msg, failed_when cleared its failed flag
+- name: Show how long each port took to drain, warn about the ones not drained
+  ansible.builtin.debug:
+    msg: >-
+      {{ 'WARNING: port ' ~ item.item.0 ~ ' ' ~ family ~ ' still has client connections after ' ~ item.elapsed ~ ' seconds, continuing anyway'
+         if item.msg is defined else
+         'Port ' ~ item.item.0 ~ ' ' ~ family ~ ' drained in ' ~ item.elapsed ~ ' seconds' }}
+  vars:
+    family: "{{ 'IPv6' if item.item.1 == '::' else 'IPv4' }}"
+  loop: "{{ rolling_deploy_drain_result.results | default([]) | selectattr('elapsed', 'defined') | list }}"
+  loop_control:
+    label: "{{ item.item.0 }} {{ family }}"
+  when: rolling_deploy_starting | bool
+  tags:
     - rolling_deploy
     - always
