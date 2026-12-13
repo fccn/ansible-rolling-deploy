@@ -124,10 +124,6 @@ rolling_deploy_parent_servers_ipv6:
         rolling_deploy_starting: true
       when: groups['app_servers'] | length > 1
 
-    - name: Wait for active connections to drain
-      wait_for:
-        timeout: 30
-
     # Your deployment tasks here
     - name: Deploy application
       docker_container:
