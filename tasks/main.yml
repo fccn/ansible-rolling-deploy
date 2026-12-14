@@ -10,6 +10,98 @@
     - rolling_deploy
     - always
 
+# Installed before blocking, so a failed install doesn't leave the node blocked
+- name: Install conntrack, to count the client connections left after blocking
+  when: rolling_deploy_starting | bool and rolling_deploy_drain_ports | length > 0
+  tags:
+    - rolling_deploy
+    - always
+  block:
+    - name: Gather the OS family, to know the conntrack package name
+      ansible.builtin.setup:
+        gather_subset:
+          - min
+      when: ansible_facts['os_family'] is not defined
+
+    - name: Install the conntrack package
+      ansible.builtin.package:
+        name: "{{ rolling_deploy_conntrack_package }}"
+        state: present
+      become: yes
+
+# Draining starts by rejecting only the new connections from the parent servers, with a TCP reset, so their
+# health checks fail at once while the connections already open can finish. The DROP rules below, inserted
+# above these after the draining, then block everything. Always removed on stop, in case draining was on
+# when blocking.
+- name: Reject new connections from parent servers IPv4 using iptables
+  iptables:
+    ip_version: ipv4
+    action: insert # rule should be inserted at the top
+    rule_num: "1"
+    chain: "{{ item }}"
+    source: "{{ rolling_deploy_parent_servers_ipv4 | join(',') }}"
+    protocol: tcp # tcp-reset only works on a rule matching TCP
+    # Only the packets opening a connection, not conntrack's NEW state: when connection tracking only starts
+    # with this rule, conntrack sees the next packet of each connection already open as NEW too
+    syn: match
+    jump: REJECT
+    reject_with: tcp-reset
+    comment: Reject new parent servers connections while draining the open ones
+    state: "{{ rolling_deploy_iptables_state }}" # present or absent
+  loop: "{{ rolling_deploy_chains }}"
+  when: not rolling_deploy_starting | bool or rolling_deploy_drain_ports | length > 0
+  become: yes
+  tags:
+    - rolling_deploy
+    - always
+
+- name: Reject new connections from parent servers IPv6 using iptables
+  iptables:
+    ip_version: ipv6
+    action: insert # rule should be inserted at the top
+    rule_num: "1"
+    chain: "{{ item }}"
+    source: "{{ rolling_deploy_parent_servers_ipv6 | join(',') }}"
+    protocol: tcp # tcp-reset only works on a rule matching TCP
+    # Only the packets opening a connection, not conntrack's NEW state: when connection tracking only starts
+    # with this rule, conntrack sees the next packet of each connection already open as NEW too
+    syn: match
+    jump: REJECT
+    reject_with: tcp-reset
+    comment: Reject new parent servers connections while draining the open ones
+    state: "{{ rolling_deploy_iptables_state }}" # present or absent
+  loop: "{{ rolling_deploy_chains }}"
+  when:
+    - rolling_deploy_parent_servers_ipv6 | length > 0
+    - not rolling_deploy_starting | bool or rolling_deploy_drain_ports | length > 0
+  become: yes
+  tags:
+    - rolling_deploy
+    - always
+
+- name: Wait for the parent servers to stop sending connections
+  rolling_deploy_conntrack_drain:
+    ports: "{{ rolling_deploy_drain_ports }}"
+    families: "{{ ['ipv4'] + (['ipv6'] if rolling_deploy_parent_servers_ipv6 | length > 0 else []) }}"
+    states: "{{ rolling_deploy_drain_active_connection_states }}"
+    exclude_hosts: "{{ rolling_deploy_drain_exclude_hosts }}"
+    delay: "{{ rolling_deploy_drain_delay }}"
+    timeout: "{{ rolling_deploy_drain_timeout }}"
+  register: rolling_deploy_drain_result
+  become: yes
+  when: rolling_deploy_starting | bool and rolling_deploy_drain_ports | length > 0
+  tags:
+    - rolling_deploy
+    - always
+
+- name: Show how long the ports took to drain, warn when they didn't
+  ansible.builtin.debug:
+    msg: "{{ rolling_deploy_drain_result.msg }}"
+  when: rolling_deploy_drain_result is not skipped
+  tags:
+    - rolling_deploy
+    - always
+
 - name: Debug rolling deploy action IPv4
   debug:
     msg: "{{ 'Block' if rolling_deploy_starting | bool else 'Open' }} parent servers {{ rolling_deploy_parent_servers_ipv4 | join(',') }} on iptables"
@@ -57,48 +149,6 @@
   loop: "{{ rolling_deploy_chains }}"
   when: rolling_deploy_parent_servers_ipv6 | length > 0
   become: yes
-  tags:
-    - rolling_deploy
-    - always
-
-# wait_for only counts the connections to the local IP given in host, 127.0.0.1 by default: 0.0.0.0 counts
-# the IPv4 connections to any local IP (IPv4-mapped IPv6 ones included), :: the native IPv6 ones
-- name: Wait for the parent servers to stop sending connections
-  ansible.builtin.wait_for:
-    host: "{{ item.1 }}"
-    port: "{{ item.0 }}"
-    state: drained
-    active_connection_states: "{{ rolling_deploy_drain_active_connection_states }}"
-    exclude_hosts: "{{ rolling_deploy_drain_exclude_hosts }}"
-    timeout: "{{ rolling_deploy_drain_timeout }}"
-  vars:
-    rolling_deploy_drain_hosts: "{{ ['0.0.0.0'] + (['::'] if rolling_deploy_parent_servers_ipv6 | length > 0 else []) }}"
-  loop: "{{ rolling_deploy_drain_ports | product(rolling_deploy_drain_hosts) | list }}"
-  register: rolling_deploy_drain_result
-  # Some connections may never drain: only the timeout is ignored, to continue after it. Any other error, like
-  # an unknown connection state or an exclude host that doesn't resolve, fails instead of skipping the draining.
-  # In a loop, the registered variable is the result of the current item.
-  failed_when: >-
-    rolling_deploy_drain_result.failed | default(false)
-    and rolling_deploy_drain_result.msg | default('') is not match('Timeout when waiting for .+ to drain')
-  when: rolling_deploy_starting | bool
-  tags:
-    - rolling_deploy
-    - always
-
-# Only the timeout gets here with a msg, failed_when cleared its failed flag
-- name: Show how long each port took to drain, warn about the ones not drained
-  ansible.builtin.debug:
-    msg: >-
-      {{ 'WARNING: port ' ~ item.item.0 ~ ' ' ~ family ~ ' still has client connections after ' ~ item.elapsed ~ ' seconds, continuing anyway'
-         if item.msg is defined else
-         'Port ' ~ item.item.0 ~ ' ' ~ family ~ ' drained in ' ~ item.elapsed ~ ' seconds' }}
-  vars:
-    family: "{{ 'IPv6' if item.item.1 == '::' else 'IPv4' }}"
-  loop: "{{ rolling_deploy_drain_result.results | default([]) | selectattr('elapsed', 'defined') | list }}"
-  loop_control:
-    label: "{{ item.item.0 }} {{ family }}"
-  when: rolling_deploy_starting | bool
   tags:
     - rolling_deploy
     - always

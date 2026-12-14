@@ -19,6 +19,8 @@ An Ansible role for implementing zero-downtime rolling deployments across a clus
 - **OS**: Linux distribution with iptables support (Ubuntu, Debian, CentOS/RHEL)
 - **Privileges**: Root/sudo access for iptables management
 - **Network**: Upstream load balancers configured to respect connection blocks
+- **Connection draining**: connection tracking active on the nodes, as Docker, firewalld, ufw or any iptables
+  `state`/`conntrack` rule turn it on. The role installs the `conntrack` command.
 
 ## Installation
 
@@ -53,9 +55,11 @@ roles:
 | `rolling_deploy_iptables_state` | Auto-calculated | Iptables rule state (`present` or `absent`) |
 | `rolling_deploy_chains` | `[FORWARD, INPUT]` | Iptables chains to modify |
 | `rolling_deploy_drain_ports` | `[80, 443]` | Local ports to wait to have no client connection after blocking, `[]` to disable |
-| `rolling_deploy_drain_timeout` | `300` | Seconds to wait for each port to drain, per IP family, then it warns and continues |
+| `rolling_deploy_drain_delay` | `30` | Seconds to wait once after blocking, before checking the connections, so the load balancers notice the node is blocked |
+| `rolling_deploy_drain_timeout` | `300` | Seconds to wait for all the ports to drain, after the delay, then it warns and continues |
 | `rolling_deploy_drain_exclude_hosts` | `[]` | Remote IPs or hostnames whose connections don't count, like monitoring servers |
-| `rolling_deploy_drain_active_connection_states` | `[ESTABLISHED, SYN_RECV]` | TCP states counted as a client connection |
+| `rolling_deploy_drain_active_connection_states` | `[ESTABLISHED, SYN_RECV]` | Conntrack TCP states counted as a client connection |
+| `rolling_deploy_conntrack_package` | `conntrack` on Debian, `conntrack-tools` otherwise | Package installed for the `conntrack` command |
 
 See [defaults/main.yml](defaults/main.yml) for complete variable definitions.
 
@@ -176,10 +180,12 @@ rolling_deploy_parent_servers_ipv6:
 
 1. **Traffic Blocking Phase** (`rolling_deploy_starting: true`)
    - Inserts iptables rules at the top of FORWARD and INPUT chains
-   - Drops every packet from the specified load balancers, including the ones of connections already open,
-     so their health checks fail and they stop sending traffic to the node
-   - Waits until no client connection is left on `rolling_deploy_drain_ports`, up to
-     `rolling_deploy_drain_timeout` seconds for each port and IP family, then warns and continues
+   - Rejects only the new TCP connections from the specified load balancers, with a TCP reset, so their health
+     checks fail and they stop sending traffic to the node, while the connections already open can finish
+   - Waits `rolling_deploy_drain_delay` seconds, then until no client connection is left on
+     `rolling_deploy_drain_ports`, up to `rolling_deploy_drain_timeout` seconds, then warns and continues
+   - Drops every packet from the load balancers, including the ones of connections still open
+   - With `rolling_deploy_drain_ports: []`, drops every packet from the load balancers right away instead
 
 2. **Deployment Phase**
    - Node is isolated from new traffic
@@ -187,7 +193,7 @@ rolling_deploy_parent_servers_ipv6:
    - Health checks can be performed in isolation
 
 3. **Traffic Restoration Phase** (`rolling_deploy_starting: false`)
-   - Removes iptables blocking rules
+   - Removes iptables blocking rules, the reject and the drop ones
    - Node begins accepting new connections
    - Load balancer resumes forwarding traffic
 
@@ -213,20 +219,34 @@ This ensures at least some nodes remain available during the deployment.
 
 ### Connection Draining
 
-When blocking, the role waits until the load balancers have really stopped sending connections to the node:
-no connection in `ESTABLISHED` or `SYN_RECV` state is left on the `rolling_deploy_drain_ports`, to any local IPv4
-address, and to any IPv6 address too when `rolling_deploy_parent_servers_ipv6` is set. It doesn't fail
-when a port doesn't drain within `rolling_deploy_drain_timeout`, a long download or a client the load balancer
-keeps sending to the node (source IP persistence) can keep it busy, it warns and continues. It shows how long
-each port took to drain. Any other error, like an unknown connection state, fails the play with the node still
+When blocking, the role first rejects only the new TCP connections from the load balancers, with a TCP reset:
+their health checks fail at once, while the requests already open, through the load balancers or not, can
+finish. It then waits until the load balancers have really stopped sending connections to the node: first
+`rolling_deploy_drain_delay` seconds, so the load balancers notice their health checks fail, then until no
+connection in `ESTABLISHED` or `SYN_RECV` state is left on the `rolling_deploy_drain_ports`. IPv6 connections
+count too when `rolling_deploy_parent_servers_ipv6` is set. Only then it drops every packet from the load
+balancers, as `rolling_deploy_drain_ports: []` does right away.
+
+It counts the connections in the conntrack table, not the node's own sockets, so it also sees the
+connections forwarded to Docker containers on a bridge network. A connection counts when its original
+destination is one of the node's addresses and ports, so the node's own outgoing connections, and its
+containers' ones, don't. Neither do the connections from the node to itself.
+
+It doesn't fail when the ports don't drain within `rolling_deploy_drain_timeout`: a long download or a client
+the load balancer keeps sending to the node (source IP persistence) can keep them busy, so it warns with the
+number of connections left on each port and continues. It shows how long the ports took to drain. Any other
+error, like an unknown connection state or a missing `conntrack` command, fails the play with the node still
 blocked: fix it and run again, or run with `rolling_deploy_starting: false` to unblock the node.
 
-The timeout applies to each port, once for IPv4 and once more for IPv6 when `rolling_deploy_parent_servers_ipv6`
-is set, one after the other. A node whose ports never drain waits up to `rolling_deploy_drain_timeout` × number
-of ports × number of IP families: with the defaults, 2 × 300 seconds = 10 minutes, 20 minutes with IPv6.
+A single timeout covers all the ports and IP families: a node whose ports never drain waits
+`rolling_deploy_drain_delay` + `rolling_deploy_drain_timeout` seconds, 330 seconds with the defaults.
 
 Connections from servers that check the node directly, not through the load balancers, never drain: add them
 to `rolling_deploy_drain_exclude_hosts`.
+
+The connections are counted from the conntrack table, so connection tracking must be active on the node.
+Docker, firewalld, ufw and any iptables `state` or `conntrack` rule turn it on. When conntrack shows no TCP
+connection at all, not even Ansible's own SSH connection, the role warns that it couldn't count them.
 
 ### Health Checks
 
@@ -265,6 +285,10 @@ If deployment fails and rules aren't cleaned up:
 # Remove blocking rules
 sudo iptables -D INPUT -s <load_balancer_ip> -j DROP
 sudo iptables -D FORWARD -s <load_balancer_ip> -j DROP
+
+# List the reject rules of the draining, then remove each with -D and the same rule spec
+sudo iptables -S INPUT | grep REJECT
+sudo iptables -S FORWARD | grep REJECT
 ```
 
 ### Verify Role Execution
