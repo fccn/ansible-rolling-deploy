@@ -6,19 +6,111 @@
       - rolling_deploy_parent_servers_ipv4 is defined
       - rolling_deploy_parent_servers_ipv4 | length > 0
     fail_msg: "rolling_deploy_parent_servers_ipv4 is not defined or empty. Please define it in your playbook or inventory."
-  tags: 
+  tags:
+    - rolling_deploy
+    - always
+
+# Installed before blocking, so a failed install doesn't leave the node blocked
+- name: Install conntrack, to count the client connections left after blocking
+  when: rolling_deploy_starting | bool and rolling_deploy_drain_ports | length > 0
+  tags:
+    - rolling_deploy
+    - always
+  block:
+    - name: Gather the OS family, to know the conntrack package name
+      ansible.builtin.setup:
+        gather_subset:
+          - min
+      when: ansible_facts['os_family'] is not defined
+
+    - name: Install the conntrack package
+      ansible.builtin.package:
+        name: "{{ rolling_deploy_conntrack_package }}"
+        state: present
+      become: yes
+
+# Draining starts by rejecting only the new connections from the parent servers, with a TCP reset, so their
+# health checks fail at once while the connections already open can finish. The DROP rules below, inserted
+# above these after the draining, then block everything. Always removed on stop, in case draining was on
+# when blocking.
+- name: Reject new connections from parent servers IPv4 using iptables
+  iptables:
+    ip_version: ipv4
+    action: insert # rule should be inserted at the top
+    rule_num: "1"
+    chain: "{{ item }}"
+    source: "{{ rolling_deploy_parent_servers_ipv4 | join(',') }}"
+    protocol: tcp # tcp-reset only works on a rule matching TCP
+    # Only the packets opening a connection, not conntrack's NEW state: when connection tracking only starts
+    # with this rule, conntrack sees the next packet of each connection already open as NEW too
+    syn: match
+    jump: REJECT
+    reject_with: tcp-reset
+    comment: Reject new parent servers connections while draining the open ones
+    state: "{{ rolling_deploy_iptables_state }}" # present or absent
+  loop: "{{ rolling_deploy_chains }}"
+  when: not rolling_deploy_starting | bool or rolling_deploy_drain_ports | length > 0
+  become: yes
+  tags:
+    - rolling_deploy
+    - always
+
+- name: Reject new connections from parent servers IPv6 using iptables
+  iptables:
+    ip_version: ipv6
+    action: insert # rule should be inserted at the top
+    rule_num: "1"
+    chain: "{{ item }}"
+    source: "{{ rolling_deploy_parent_servers_ipv6 | join(',') }}"
+    protocol: tcp # tcp-reset only works on a rule matching TCP
+    # Only the packets opening a connection, not conntrack's NEW state: when connection tracking only starts
+    # with this rule, conntrack sees the next packet of each connection already open as NEW too
+    syn: match
+    jump: REJECT
+    reject_with: tcp-reset
+    comment: Reject new parent servers connections while draining the open ones
+    state: "{{ rolling_deploy_iptables_state }}" # present or absent
+  loop: "{{ rolling_deploy_chains }}"
+  when:
+    - rolling_deploy_parent_servers_ipv6 | length > 0
+    - not rolling_deploy_starting | bool or rolling_deploy_drain_ports | length > 0
+  become: yes
+  tags:
+    - rolling_deploy
+    - always
+
+- name: Wait for the parent servers to stop sending connections
+  rolling_deploy_conntrack_drain:
+    ports: "{{ rolling_deploy_drain_ports }}"
+    families: "{{ ['ipv4'] + (['ipv6'] if rolling_deploy_parent_servers_ipv6 | length > 0 else []) }}"
+    states: "{{ rolling_deploy_drain_active_connection_states }}"
+    exclude_hosts: "{{ rolling_deploy_drain_exclude_hosts }}"
+    delay: "{{ rolling_deploy_drain_delay }}"
+    timeout: "{{ rolling_deploy_drain_timeout }}"
+  register: rolling_deploy_drain_result
+  become: yes
+  when: rolling_deploy_starting | bool and rolling_deploy_drain_ports | length > 0
+  tags:
+    - rolling_deploy
+    - always
+
+- name: Show how long the ports took to drain, warn when they didn't
+  ansible.builtin.debug:
+    msg: "{{ rolling_deploy_drain_result.msg }}"
+  when: rolling_deploy_drain_result is not skipped
+  tags:
     - rolling_deploy
     - always
 
 - name: Debug rolling deploy action IPv4
   debug:
-    msg: "{{ 'Block' if ( rolling_deploy_starting | default('false') ) else 'Open' }} parent servers {{ rolling_deploy_parent_servers_ipv4 | join(',') }} on iptables"
-  tags: 
+    msg: "{{ 'Block' if rolling_deploy_starting | bool else 'Open' }} parent servers {{ rolling_deploy_parent_servers_ipv4 | join(',') }} on iptables"
+  tags:
     - rolling_deploy
     - always
 
 - name: Change parent servers IPv4 using iptables
-  iptables: 
+  iptables:
     ip_version: ipv4
     action: insert # rule should be inserted at the top
     rule_num: "1"
@@ -30,20 +122,20 @@
   loop: "{{ rolling_deploy_chains }}"
   when: rolling_deploy_parent_servers_ipv4 | length > 0
   become: yes
-  tags: 
+  tags:
     - rolling_deploy
     - always
 
 - name: Debug rolling deploy action IPv6
   debug:
-    msg: "{{ 'Block' if ( rolling_deploy_starting | default('false') ) else 'Open' }} parent servers {{ rolling_deploy_parent_servers_ipv6 | join(',') }} on iptables"
+    msg: "{{ 'Block' if rolling_deploy_starting | bool else 'Open' }} parent servers {{ rolling_deploy_parent_servers_ipv6 | join(',') }} on iptables"
   when: rolling_deploy_parent_servers_ipv6 | length > 0
-  tags: 
+  tags:
     - rolling_deploy
     - always
 
 - name: Change parent servers IPv6 using iptables
-  iptables: 
+  iptables:
     ip_version: ipv6
     # Rule should be inserted at the top
     action: insert
@@ -57,6 +149,6 @@
   loop: "{{ rolling_deploy_chains }}"
   when: rolling_deploy_parent_servers_ipv6 | length > 0
   become: yes
-  tags: 
+  tags:
     - rolling_deploy
     - always
