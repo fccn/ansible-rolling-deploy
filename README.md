@@ -180,10 +180,12 @@ rolling_deploy_parent_servers_ipv6:
 
 1. **Traffic Blocking Phase** (`rolling_deploy_starting: true`)
    - Inserts iptables rules at the top of FORWARD and INPUT chains
-   - Drops every packet from the specified load balancers, including the ones of connections already open,
-     so their health checks fail and they stop sending traffic to the node
+   - Rejects only the new TCP connections from the specified load balancers, with a TCP reset, so their health
+     checks fail and they stop sending traffic to the node, while the connections already open can finish
    - Waits `rolling_deploy_drain_delay` seconds, then until no client connection is left on
      `rolling_deploy_drain_ports`, up to `rolling_deploy_drain_timeout` seconds, then warns and continues
+   - Drops every packet from the load balancers, including the ones of connections still open
+   - With `rolling_deploy_drain_ports: []`, drops every packet from the load balancers right away instead
 
 2. **Deployment Phase**
    - Node is isolated from new traffic
@@ -191,7 +193,7 @@ rolling_deploy_parent_servers_ipv6:
    - Health checks can be performed in isolation
 
 3. **Traffic Restoration Phase** (`rolling_deploy_starting: false`)
-   - Removes iptables blocking rules
+   - Removes iptables blocking rules, the reject and the drop ones
    - Node begins accepting new connections
    - Load balancer resumes forwarding traffic
 
@@ -217,10 +219,13 @@ This ensures at least some nodes remain available during the deployment.
 
 ### Connection Draining
 
-When blocking, the role waits until the load balancers have really stopped sending connections to the node.
-It first waits `rolling_deploy_drain_delay` seconds, so the load balancers notice their health checks fail,
-then until no connection in `ESTABLISHED` or `SYN_RECV` state is left on the `rolling_deploy_drain_ports`.
-IPv6 connections count too when `rolling_deploy_parent_servers_ipv6` is set.
+When blocking, the role first rejects only the new TCP connections from the load balancers, with a TCP reset:
+their health checks fail at once, while the requests already open, through the load balancers or not, can
+finish. It then waits until the load balancers have really stopped sending connections to the node: first
+`rolling_deploy_drain_delay` seconds, so the load balancers notice their health checks fail, then until no
+connection in `ESTABLISHED` or `SYN_RECV` state is left on the `rolling_deploy_drain_ports`. IPv6 connections
+count too when `rolling_deploy_parent_servers_ipv6` is set. Only then it drops every packet from the load
+balancers, as `rolling_deploy_drain_ports: []` does right away.
 
 It counts the connections in the conntrack table, not the node's own sockets, so it also sees the
 connections forwarded to Docker containers on a bridge network. A connection counts when its original
@@ -280,6 +285,10 @@ If deployment fails and rules aren't cleaned up:
 # Remove blocking rules
 sudo iptables -D INPUT -s <load_balancer_ip> -j DROP
 sudo iptables -D FORWARD -s <load_balancer_ip> -j DROP
+
+# List the reject rules of the draining, then remove each with -D and the same rule spec
+sudo iptables -S INPUT | grep REJECT
+sudo iptables -S FORWARD | grep REJECT
 ```
 
 ### Verify Role Execution

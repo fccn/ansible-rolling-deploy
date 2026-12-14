@@ -15,8 +15,9 @@ rolling_deploy_chains:
   - FORWARD # if docker based deployment
   - INPUT   # if non-docker based deployment or docker using host network mode
 
-# Connection draining, after blocking the parent servers: wait until no client connection is left on
-# these local ports, so the load balancers have really stopped sending traffic to this node.
+# Connection draining, before dropping the parent servers' packets: reject only their new connections, with a
+# TCP reset, and wait until no client connection is left on these local ports, so the load balancers have
+# really stopped sending traffic to this node, while the connections already open can finish.
 # Counts the connections in the conntrack table, so the ones forwarded to Docker containers too.
 # Waits rolling_deploy_drain_delay seconds, then up to rolling_deploy_drain_timeout seconds for every port to
 # drain, IPv4 and IPv6 too when rolling_deploy_parent_servers_ipv6 is set, then warns and continues: a long
