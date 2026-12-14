@@ -27,20 +27,20 @@
 
 - name: Check for rules blocking parent servers ({{ rolling_deploy_check_ip_version }}, {{ rolling_deploy_check_mode }})
   vars:
-    # Delimited by "start-of-line or a space/comma" and "a space/comma or
-    # end-of-line" instead of regex \b, so an IP that's a prefix of another
-    # (e.g. 172.24.1.8 vs 172.24.1.81) can't cause a false match - iptables
-    # -S always renders -s as "-s IP1,IP2 " with those exact separators.
-    # \b doesn't help here anyway: it treats "." as already a boundary, so
-    # it can't tell a full octet apart from a truncated one.
-    rolling_deploy_source_ip_pattern: "{{ '(^|[ ,])(' ~ (rolling_deploy_check_parent_servers | map('regex_escape') | join('|')) ~ ')([ ,]|$)' }}"
-    rolling_deploy_jump_pattern: "{{ '-j (' ~ ([rolling_deploy_iptables_jump, rolling_deploy_graceful_reject_jump] | map('regex_escape') | join('|')) ~ ')([ ]|$)' }}"
+    # Delimited by "start-of-line or a space/comma" and "an optional /prefix,
+    # then a space/comma or end-of-line" instead of regex \b, so an IP that's
+    # a prefix of another (e.g. 172.24.1.8 vs 172.24.1.81) can't cause a false
+    # match - iptables -S renders -s as "-s IP1/32,IP2/32 ", adding the prefix
+    # length to every address. \b doesn't help here anyway: it treats "." as
+    # already a boundary, so it can't tell a full octet apart from a truncated one.
+    rolling_deploy_source_ip_pattern: "{{ '(^|[ ,])(' ~ (rolling_deploy_check_parent_servers | map('regex_escape') | join('|')) ~ ')(/[0-9]+)?([ ,]|$)' }}"
+    rolling_deploy_jump_pattern: "-j (DROP|REJECT)( |$)"
     rolling_deploy_matching_lines: "{{ rolling_deploy_existing_rules.results | map(attribute='stdout_lines') | flatten
       | select('search', rolling_deploy_source_ip_pattern)
       | select('search', rolling_deploy_jump_pattern)
       | list }}"
     rolling_deploy_recognized_lines: "{{ rolling_deploy_matching_lines
-      | select('search', ([rolling_deploy_iptables_comment, rolling_deploy_graceful_reject_comment] | map('regex_escape') | join('|')))
+      | select('search', rolling_deploy_iptables_comment | regex_escape)
       | list }}"
     rolling_deploy_foreign_lines: "{{ rolling_deploy_matching_lines | difference(rolling_deploy_recognized_lines) }}"
     rolling_deploy_lines_to_fail_on: "{{ rolling_deploy_foreign_lines if rolling_deploy_check_mode == 'preflight' else rolling_deploy_matching_lines }}"
