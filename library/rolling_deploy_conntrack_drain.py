@@ -10,6 +10,10 @@ description:
     Docker containers on a bridge network, that the host's own sockets don't show.
   - Counts the connections whose original destination is one of this node's addresses and port is
     one of O(ports). Skips the connections from this node itself and from O(exclude_hosts).
+  - With O(max_idle), skips the connections without any packet for more than O(max_idle) seconds. Conntrack
+    keeps an idle established connection, like one whose client went away, for
+    C(nf_conntrack_tcp_timeout_established) seconds, 5 days by default, so without it they keep the ports
+    from draining until the timeout.
   - Waits O(delay) seconds once, then until no connection is left or O(timeout) seconds have passed.
     A timeout doesn't fail, it returns RV(drained) false, as some connections may never drain.
   - Needs root and the conntrack command.
@@ -47,6 +51,14 @@ options:
     description: Seconds between checks.
     type: int
     default: 2
+  max_idle:
+    description:
+      - Seconds without any packet after which a connection doesn't count, 0 to count every connection.
+      - The idle time is the conntrack timeout of the connection's state minus the seconds it has left. When
+        it can't be told apart, like for a connection with unacknowledged data, the shortest idle time is
+        taken, so an idle connection may still count but an active one is never skipped.
+    type: int
+    default: 0
 '''
 
 RETURN = r'''
@@ -58,6 +70,9 @@ elapsed:
   type: int
 remaining:
   description: Number of client connections left on each port, by port.
+  type: dict
+idle:
+  description: Number of client connections skipped on each port by O(max_idle), by port, on the last check.
   type: dict
 msg:
   description: How long the ports took to drain, or a warning with the ports not drained.
@@ -76,10 +91,17 @@ CONNTRACK_TCP_STATES = [
     'LAST_ACK', 'TIME_WAIT', 'CLOSE', 'SYN_SENT2',
 ]
 
-# The first tuple of a `conntrack -L` line is the original direction, as the client sent it:
+# The first tuple of a `conntrack -L` line is the original direction, as the client sent it, after the
+# seconds the connection has left before conntrack forgets it:
 # tcp      6 431999 ESTABLISHED src=192.0.2.10 dst=198.51.100.5 sport=51234 dport=443 src=... [ASSURED] ...
 CONNTRACK_LINE = re.compile(
-    r'^tcp\s+\d+\s+\d+\s+(?P<state>\S+)\s+src=(?P<src>\S+)\s+dst=(?P<dst>\S+)\s+sport=\d+\s+dport=(?P<dport>\d+)')
+    r'^tcp\s+\d+\s+(?P<timeout>\d+)\s+(?P<state>\S+)\s+src=(?P<src>\S+)\s+dst=(?P<dst>\S+)\s+sport=\d+\s+'
+    r'dport=(?P<dport>\d+)')
+
+# Each packet sets a connection's timeout to the one of its state, or to the unacknowledged or max_retrans
+# one when these are shorter and the connection has unacknowledged data or retransmissions
+CONNTRACK_TIMEOUT_SYSCTL = '/proc/sys/net/netfilter/nf_conntrack_tcp_timeout_%s'
+CONNTRACK_TIMEOUT_SHORTER = ['unacknowledged', 'max_retrans']
 
 # `ip -o addr show` lists one address per line, like "2: eth0    inet 198.51.100.5/24 brd ..."
 IP_ADDR_LINE = re.compile(r'\sinet6?\s+(?P<address>[0-9a-fA-F.:]+)/')
@@ -98,11 +120,38 @@ def resolve(module, host):
         module.fail_json(msg="Can't resolve exclude host %s: %s" % (host, e))
 
 
-def remaining_connections(module, local, excluded):
-    """Count the client connections left on each port, and every TCP connection tracked."""
+def read_timeout(name):
+    try:
+        with open(CONNTRACK_TIMEOUT_SYSCTL % name) as f:
+            return int(f.read())
+    except (IOError, OSError, ValueError):
+        return None
+
+
+def conntrack_timeouts(states):
+    """The conntrack timeouts a connection may have, by state. None for a state without its own timeout
+    sysctl, like SYN_SENT2, so its connections always count."""
+    shorter = [t for t in (read_timeout(name) for name in CONNTRACK_TIMEOUT_SHORTER) if t is not None]
+    timeouts = {}
+    for state in states:
+        timeout = read_timeout(state.lower())
+        timeouts[state] = None if timeout is None else [timeout] + shorter
+    return timeouts
+
+
+def idle_seconds(timeouts, left):
+    """The shortest time a connection with this many seconds left can have been idle, None when unknown."""
+    idle = [timeout - left for timeout in timeouts or [] if timeout >= left]
+    return min(idle) if idle else None
+
+
+def remaining_connections(module, local, excluded, timeouts):
+    """Count the client connections left on each port, the idle ones skipped, and every TCP connection tracked."""
     ports = set(module.params['ports'])
     states = set(module.params['states'])
+    max_idle = module.params['max_idle']
     remaining = dict((port, 0) for port in ports)
+    idle = dict((port, 0) for port in ports)
     tracked = 0
     for family in module.params['families']:
         rc, out, err = module.run_command(['conntrack', '-L', '-f', family, '-p', 'tcp'])
@@ -118,8 +167,12 @@ def remaining_connections(module, local, excluded):
             port = int(match.group('dport'))
             if (match.group('state') in states and port in ports and dst in local
                     and src not in local and src not in excluded):
-                remaining[port] += 1
-    return remaining, tracked
+                seconds = idle_seconds(timeouts.get(match.group('state')), int(match.group('timeout')))
+                if max_idle and seconds is not None and seconds > max_idle:
+                    idle[port] += 1
+                else:
+                    remaining[port] += 1
+    return remaining, idle, tracked
 
 
 def main():
@@ -132,6 +185,7 @@ def main():
             delay=dict(type='int', default=0),
             timeout=dict(type='int', default=300),
             sleep=dict(type='int', default=2),
+            max_idle=dict(type='int', default=0),
         ),
         supports_check_mode=False,
     )
@@ -144,11 +198,13 @@ def main():
     for host in module.params['exclude_hosts']:
         excluded |= resolve(module, host)
 
+    timeouts = conntrack_timeouts(module.params['states']) if module.params['max_idle'] else {}
+
     time.sleep(module.params['delay'])
 
     start = time.monotonic()
     while True:
-        remaining, tracked = remaining_connections(module, local, excluded)
+        remaining, idle, tracked = remaining_connections(module, local, excluded, timeouts)
         drained = not any(remaining.values())
         elapsed = time.monotonic() - start
         if drained or elapsed >= module.params['timeout']:
@@ -165,6 +221,10 @@ def main():
     else:
         msg = 'WARNING: client connections still left after %d seconds, continuing anyway: %s' % (
             elapsed, ', '.join('port %d has %d' % (port, count) for port, count in sorted(remaining.items()) if count))
+    if any(idle.values()):
+        msg += ', skipped the connections idle for more than %d seconds: %s' % (
+            module.params['max_idle'],
+            ', '.join('port %d has %d' % (port, count) for port, count in sorted(idle.items()) if count))
 
     module.exit_json(
         changed=False,
@@ -172,6 +232,7 @@ def main():
         drained=drained,
         elapsed=int(elapsed),
         remaining=dict((str(port), count) for port, count in sorted(remaining.items())),
+        idle=dict((str(port), count) for port, count in sorted(idle.items())),
     )
 
 
