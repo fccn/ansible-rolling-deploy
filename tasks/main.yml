@@ -87,6 +87,7 @@
     exclude_hosts: "{{ rolling_deploy_drain_exclude_hosts }}"
     delay: "{{ rolling_deploy_drain_delay }}"
     timeout: "{{ rolling_deploy_drain_timeout }}"
+    max_idle: "{{ rolling_deploy_drain_max_idle }}"
   register: rolling_deploy_drain_result
   become: yes
   when: rolling_deploy_starting | bool and rolling_deploy_drain_ports | length > 0
