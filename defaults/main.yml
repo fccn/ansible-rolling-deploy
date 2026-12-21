@@ -37,10 +37,10 @@ rolling_deploy_drain_exclude_hosts: []
 
 # Seconds without any packet after which a client connection doesn't count, 0 to count every connection.
 # Conntrack keeps an idle established connection, like one whose client went away, until its
-# nf_conntrack_tcp_timeout_established (5 days by default), so these would keep the ports from draining until
+# nf_conntrack_tcp_timeout_established (5 days by default), so these keep the ports from draining until
 # rolling_deploy_drain_timeout. A request waiting longer than this for a slow backend, with no packet meanwhile,
-# doesn't count either.
-rolling_deploy_drain_max_idle: 60
+# doesn't count either: set it above the longest time the service lets a request wait without a packet.
+rolling_deploy_drain_max_idle: 0
 
 # Conntrack TCP states counted as a client connection. Without TIME_WAIT, that lingers after the connection is closed.
 rolling_deploy_drain_active_connection_states:

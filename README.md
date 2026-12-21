@@ -65,7 +65,7 @@ ansible-galaxy install -r requirements.yml -p vendor/roles
 | `rolling_deploy_drain_ports` | `[80, 443]` | Local ports to wait to have no client connection after blocking, `[]` to disable |
 | `rolling_deploy_drain_delay` | `30` | Seconds to wait once after blocking, before checking the connections, so the load balancers notice the node is blocked |
 | `rolling_deploy_drain_timeout` | `300` | Seconds to wait for all the ports to drain, after the delay, then it warns and continues |
-| `rolling_deploy_drain_max_idle` | `60` | Seconds without any packet after which a connection doesn't count, `0` to count every connection |
+| `rolling_deploy_drain_max_idle` | `0` | Seconds without any packet after which a connection doesn't count, `0` to count every connection |
 | `rolling_deploy_drain_exclude_hosts` | `[]` | Remote IPs or hostnames whose connections don't count, like monitoring servers |
 | `rolling_deploy_drain_active_connection_states` | `[ESTABLISHED, SYN_RECV]` | Conntrack TCP states counted as a client connection |
 | `rolling_deploy_conntrack_package` | `conntrack` on Debian, `conntrack-tools` otherwise | Package installed for the `conntrack` command |
@@ -357,14 +357,15 @@ blocked: fix it and run again, or run with `rolling_deploy_starting: false` to u
 A single timeout covers all the ports and IP families: a node whose ports never drain waits
 `rolling_deploy_drain_delay` + `rolling_deploy_drain_timeout` seconds, 330 seconds with the defaults.
 
-Connections without any packet for more than `rolling_deploy_drain_max_idle` seconds (default `60`) don't
-count. Conntrack keeps an idle established connection, like one whose client went away without closing it,
-until `nf_conntrack_tcp_timeout_established`, 5 days by default. Counting them, a busy node would always wait
-the whole `rolling_deploy_drain_timeout`. The idle time comes from the seconds conntrack gives the connection
-left. When it can't be told for sure, like for a connection with unacknowledged data, the shortest possible
-idle time is taken, so an active connection always counts. A request that has been waiting longer than
-`rolling_deploy_drain_max_idle` for a slow backend, without any packet meanwhile, doesn't count either: raise
-it when such requests must finish, or set `0` to count every connection.
+Conntrack keeps an idle established connection, like one whose client went away without closing it, until
+`nf_conntrack_tcp_timeout_established`, 5 days by default. On a busy node these keep the ports from draining,
+so it waits the whole `rolling_deploy_drain_timeout`. Set `rolling_deploy_drain_max_idle` to skip the connections
+without any packet for more than that many seconds; the default `0` counts every connection. The idle time comes
+from the seconds conntrack gives the connection left. When it can't be told for sure, like for a connection with
+unacknowledged data, the shortest possible idle time is taken, so an active connection always counts. A request
+that has been waiting longer than `rolling_deploy_drain_max_idle` for a slow backend, without any packet
+meanwhile, doesn't count either: set it above the longest time the service lets a request wait without a packet,
+like Apache's `Timeout`.
 
 Connections from servers that check the node directly, not through the load balancers, never drain: add them
 to `rolling_deploy_drain_exclude_hosts`.
